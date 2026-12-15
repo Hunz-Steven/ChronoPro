@@ -278,7 +278,12 @@ function formatMMSS(s){ return `${Math.floor(s/60)}`.padStart(2,'0')+':'+`${s%60
 function showAutoSave(msg){ let el=document.getElementById("autosave-status"); if(el){ el.textContent=msg; el.style.opacity=1; setTimeout(()=>el.style.opacity=0,2500); } }
 function showError(msg){ let el=document.getElementById("error-msg"); if(el){ el.textContent=msg; el.style.display="block"; setTimeout(()=>el.style.display="none",6000); } }
 function getExerciseById(id){ return state.exercises.find(e=>e.id===id); }
-function getNextId(){ return state.exercises.length?Math.max(...state.exercises.map(e=>e.id))+1:1; }
+function getNextId(){
+  let n = parseInt(localStorage.getItem('chronoPro_nextId')) || 0;
+  n++;
+  localStorage.setItem('chronoPro_nextId', n);
+  return n;
+}
 
 // ==================== PARSE SEQUENCE AVEC CACHE ====================
 function parseExToken(tok){
@@ -303,6 +308,100 @@ function parseSequenceRaw(input){
     if(stack.length>1) throw new Error("Parenthèse");
     return stack[0].blocks;
   }catch(e){showError("Séquence: "+e.message); return [];}
+}
+// ==================== OPTION A — IDs STABLES ====================
+function blockToString(b){
+  if(b.type === 'rest') return `P${b.duration}`;
+  if(b.duration !== undefined) return `${b.isWarmup?'W':''}${b.id}:${b.duration}`;
+  if(b.tempo && b.reps) return `${b.isWarmup?'W':''}${b.id}:${b.reps}@${b.tempo}`;
+  return '';
+}
+
+function compressRepeatingTokens(strs){
+  let result = [];
+  let i = 0;
+  while(i < strs.length){
+    let bestLen = 0, bestCount = 0, bestScore = 0;
+    for(let len = 1; len <= Math.floor((strs.length - i) / 2); len++){
+      const unit = strs.slice(i, i+len).join('|');
+      let count = 1;
+      let j = i + len;
+      while(j + len <= strs.length && strs.slice(j, j+len).join('|') === unit){
+        count++;
+        j += len;
+      }
+      const score = len * count;
+      if(count > 1 && score > bestScore){
+        bestLen = len;
+        bestCount = count;
+        bestScore = score;
+      }
+    }
+    if(bestCount > 1){
+      result.push(`${bestCount}x(${strs.slice(i, i+bestLen).join('-')})`);
+      i += bestLen * bestCount;
+    } else {
+      result.push(strs[i]);
+      i++;
+    }
+  }
+  return result.join('-');
+}
+
+function blocksToSequence(blocks){
+  const strs = blocks.map(blockToString).filter(s => s);
+  return compressRepeatingTokens(strs);
+}
+
+function cleanSavedProgramsFromMissingIds(){
+  const valid = new Set(state.exercises.map(e => e.id));
+  let changed = false;
+  for(const prog of state.savedPrograms){
+    const blocks = parseSequenceRaw(prog.sequence);
+    if(!blocks.length) continue;
+    const kept = blocks.filter(b => b.type !== 'exercise' || valid.has(b.id));
+    if(kept.length !== blocks.length){
+      prog.sequence = blocksToSequence(kept);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function deleteExercise(i){
+  const ex = state.exercises[i];
+  if(!ex) return;
+
+  // Détecter l'usage (séquence active + programmes sauvegardés)
+  const rx = new RegExp(`(?:^|[-)(W])${ex.id}(?=[:@])`);
+  const inSeq = rx.test(state.sequenceInputValue);
+  const usedInProgs = state.savedPrograms.filter(p => rx.test(p.sequence));
+
+  let msg = `${t('confirmDelete')} "${ex.name}" ?`;
+  if(inSeq || usedInProgs.length){
+    msg += `\n\n⚠️ Utilisé dans :`;
+    if(inSeq) msg += `\n• la séquence active`;
+    if(usedInProgs.length) msg += `\n• ${usedInProgs.length} programme(s) : ${usedInProgs.map(p=>p.name).join(', ')}`;
+    msg += `\n\nLes références seront supprimées automatiquement.`;
+  }
+  if(!confirm(msg)) return;
+
+  // Supprimer SANS renuméroter
+  state.exercises.splice(i, 1);
+
+  // Si un workout est en cours, on le réinitialise (sécurité)
+  const workoutActive = state.timerInterval !== null || state.isTempoMode || state.isPaused || !state.isSetupPhase;
+  if(workoutActive) resetWorkoutInternal();
+
+  // Nettoyer séquence active + programmes sauvegardés
+  cleanSequenceFromMissingIds();
+  if(cleanSavedProgramsFromMissingIds()){
+    localStorage.setItem('chronoPro_savedPrograms', JSON.stringify(state.savedPrograms));
+    loadSavedPrograms();
+  }
+
+  saveAll();
+  renderExercises();
 }
 function getBlocks(){
   if(state.lastSequence !== state.sequenceInputValue){
@@ -882,7 +981,7 @@ function renderExercises(){
       <input type="text" value="${(ex.reps||"").replace(/"/g,'&quot;')}" onchange="state.exercises[${i}].reps=this.value;saveAll();" style="width:80px">
       <input type="text" placeholder="URL image" value="${ex.image||''}" onchange="state.exercises[${i}].image=this.value;saveAll();" style="width:150px">
       <input type="file" accept="image/*" onchange="((fl)=>{if(fl){const rd=new FileReader();rd.onload=e=>{state.exercises[${i}].image=e.target.result;saveAll();renderExercises();};rd.readAsDataURL(fl);}})(this.files[0])">
-      <button onclick="if(confirm('${t('confirmDelete')} ?')){state.exercises.splice(${i},1);updateIdMapping();saveAll();renderExercises();}" style="background:var(--delete-bg);padding:4px 12px">✕</button>
+      <button onclick="deleteExercise(${i})" style="background:var(--delete-bg);padding:4px 12px">✕</button>
       <span style="font-size:10px;opacity:0.6">${(ex.uid||"").slice(0,6)}</span>
     `;
     list.appendChild(d);
@@ -911,7 +1010,11 @@ function cleanInvalidExercises(){
   const before = state.exercises.length;
   state.exercises = state.exercises.filter(ex => ex && typeof ex.name === 'string' && ex.name.trim() !== '' && ex.name !== 'undefined' && ex.name !== 'null');
   if(state.exercises.length !== before){
-    updateIdMapping();
+    cleanSequenceFromMissingIds();
+    if(cleanSavedProgramsFromMissingIds()){
+      localStorage.setItem('chronoPro_savedPrograms', JSON.stringify(state.savedPrograms));
+      loadSavedPrograms();
+    }
     saveAll();
     showAutoSave(`${t('cleanDone')} ${before - state.exercises.length} ${t('exercisesRemoved')}`);
     renderExercises();
@@ -927,13 +1030,7 @@ function cleanSequenceFromMissingIds(){
     newBlocks.push(bl);
   }
   if(modified){
-    const parts = [];
-    for(let bl of newBlocks){
-      if(bl.type === 'rest') parts.push(`P${bl.duration}`);
-      else if(bl.duration !== undefined) parts.push(`${bl.isWarmup ? 'W' : ''}${bl.id}:${bl.duration}`);
-      else if(bl.tempo && bl.reps) parts.push(`${bl.isWarmup ? 'W' : ''}${bl.id}:${bl.reps}@${bl.tempo}`);
-    }
-    state.sequenceInputValue = parts.join('-');
+    state.sequenceInputValue = blocksToSequence(newBlocks);
     document.getElementById("sequence-input").value = state.sequenceInputValue;
     showAutoSave(t('seqCleaned'));
     saveAll();
@@ -1279,6 +1376,10 @@ function init(){
     ];
     localStorage.setItem('chronoPro_exercises', JSON.stringify(state.exercises));
   }
+  // Initialiser le compteur d'ID persistant (Option A — IDs stables)
+const storedNext = parseInt(localStorage.getItem('chronoPro_nextId')) || 0;
+const maxId = state.exercises.reduce((m,e)=>Math.max(m, e.id || 0), 0);
+if(storedNext < maxId) localStorage.setItem('chronoPro_nextId', maxId);
   state.sequenceInputValue = localStorage.getItem('chronoPro_sequence') || "30x(4:10-P10)-P30-30x(11:10-P20)-P30-10x(15:40-P30)";
   state.setupTime = parseInt(localStorage.getItem('chronoPro_setupTime')) || 15;
   document.getElementById("sequence-input").value = state.sequenceInputValue;
@@ -1290,6 +1391,10 @@ function init(){
   document.getElementById("lang-select").value = currentLang;
   
   cleanSequenceFromMissingIds();
+  if(cleanSavedProgramsFromMissingIds()){
+  localStorage.setItem('chronoPro_savedPrograms', JSON.stringify(state.savedPrograms));
+  loadSavedPrograms();
+  }
   updateTotalExercises();
   updateTotalTimeDisplay();
   
