@@ -1090,7 +1090,20 @@ function syncSetup(){
 function loadSavedPrograms(){
   const s = localStorage.getItem('chronoPro_savedPrograms');
   state.savedPrograms = s ? JSON.parse(s) : [];
-  state.savedPrograms.sort((a,b)=>a.name.localeCompare(b.name));
+
+  // Nettoie les espaces avant/après éventuels (et sauvegarde si modifié)
+  let changed = false;
+  state.savedPrograms.forEach(p => {
+    const trimmed = (p.name || "").trim();
+    if(p.name !== trimmed){ p.name = trimmed; changed = true; }
+  });
+  if(changed) localStorage.setItem('chronoPro_savedPrograms', JSON.stringify(state.savedPrograms));
+
+  // Tri alphanumérique naturel
+  state.savedPrograms.sort((a, b) =>
+    (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
+  );
+
   const sel = document.getElementById("program-select");
   sel.innerHTML = `<option value="">${t('loadProgram')}</option>`;
   for(let p of state.savedPrograms){
@@ -1122,6 +1135,8 @@ function saveCurrentProgram(){
   }
   let name = prompt(t('programName'), "Mon programme");
   if(!name) return;
+  name = name.trim();
+  if(!name) return;
   let existing = state.savedPrograms.find(p=>p.name===name);
   if(existing && !confirm(`${t('confirmOverwrite')} "${name}" ?`)) return;
   if(existing){
@@ -1148,7 +1163,9 @@ function deleteSelectedProgram(){
 function renameSelectedProgram(){
   const oldName = document.getElementById("program-select").value;
   if(!oldName){ alert(t('selectProgram')); return; }
-  const newName = prompt(t('renameProgramPrompt'), oldName);
+  let newName = prompt(t('renameProgramPrompt'), oldName);
+  if(!newName) return;
+  newName = newName.trim();
   if(!newName || newName === oldName) return;
   const existing = state.savedPrograms.find(p => p.name === newName);
   if(existing && !confirm(`${t('confirmOverwrite')} "${newName}" ?`)) return;
